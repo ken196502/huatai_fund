@@ -5,16 +5,15 @@
   - GET  https://am.htsc.com.hk/?f={fund_id}&l={locale}  → 基金信息 + 累积回报表
   - POST https://am.htsc.com.hk/ajax?a=line              → 净值走势 JSON
 
-站点有 Cloudflare 挑战，纯 httpx 会 403；默认用 Playwright 内置 Chromium（headless-shell）过 CF。
+站点有 Cloudflare 挑战，纯 httpx 会 403；Docker 内固定 headless + chromium-headless-shell。
 抓取完成后默认 POST 同步到内部接口 syncHtProductInfo。
 
 用法:
-  uv run python scripts/fetch_htsc.py                    # 连续抓取 f=1,2,5 并同步
+  uv run python scripts/fetch_htsc.py                    # 连续抓取，失败项下轮优先
   uv run python scripts/fetch_htsc.py --fund 2
   uv run python scripts/fetch_htsc.py --fund 1 2 5
   uv run python scripts/fetch_htsc.py --no-sync          # 只抓取不上传
-  uv run python scripts/fetch_htsc.py --headed           # 有界面（手动过 CF 时用）
-  uv run python scripts/fetch_htsc.py --fund-gap 15      # 基金间隔秒数，防 CF 硬拦
+  uv run python scripts/fetch_htsc.py --fund-gap 20      # 基金间隔秒数，防 CF 硬拦
   uv run python scripts/fetch_htsc.py --fund 5 --start 2025-01-01 --end 2026-07-07
 """
 
@@ -23,11 +22,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import random
 import re
 import sys
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,7 @@ DEFAULT_LOCALE = "hk"
 DEFAULT_FUND_IDS = [1, 2, 5]
 
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "output"
+FETCH_STATE_PATH = OUTPUT_DIR / "fetch_state.json"
 # 持久化浏览器配置，复用 Cloudflare cookie，降低反复挑战
 BROWSER_PROFILE_DIR = OUTPUT_DIR / ".browser_profile_htsc"
 
@@ -61,8 +62,9 @@ HEADERS = {
 }
 
 # 连续抓取时基金之间的间隔（秒），过短容易触发 Attention Required
-DEFAULT_FUND_GAP_SEC = 8.0
+DEFAULT_FUND_GAP_SEC = 20.0
 DEFAULT_PAGE_RETRIES = 3
+DEFAULT_NAV_RETRIES = 3
 
 logging.basicConfig(
     level=logging.INFO,
@@ -175,15 +177,36 @@ def extract_page_title(html: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def has_fund_page_content(html: str) -> bool:
+    """页面是否已加载真实基金内容（非 CF 挑战页）。"""
+    return any(
+        kw in html
+        for kw in ("累積表現", "資產淨值", "基金管理人", "FundPerformChartStar")
+    )
+
+
+def is_cf_challenge_title(title: str | None) -> bool:
+    t = (title or "").strip()
+    lower = t.lower()
+    return (
+        "just a moment" in lower
+        or "請稍候" in t
+        or "请稍候" in t
+        or "attention required" in lower
+        or "checking your browser" in lower
+    )
+
+
 def is_blocked_html(html: str) -> bool:
-    if "累積表現" in html or "資產淨值" in html or "基金管理人" in html:
+    if has_fund_page_content(html):
         return False
     lower = html.lower()
-    title = (extract_page_title(html) or "").lower()
+    title = extract_page_title(html)
+    title_lower = (title or "").lower()
     return (
         "you have been blocked" in lower
         or "attention required" in lower
-        or "just a moment" in title
+        or "just a moment" in title_lower
         or "cf-mitigated" in lower
     )
 
@@ -226,20 +249,27 @@ class HtscFundFetcher:
         headless: bool = True,
         fund_gap_sec: float = DEFAULT_FUND_GAP_SEC,
         page_retries: int = DEFAULT_PAGE_RETRIES,
+        nav_retries: int = DEFAULT_NAV_RETRIES,
         profile_dir: Path | None = None,
     ) -> None:
         self.headless = headless
         self.fund_gap_sec = fund_gap_sec
         self.page_retries = page_retries
+        self.nav_retries = nav_retries
         self.profile_dir = profile_dir or BROWSER_PROFILE_DIR
         self._pw = None
         self.browser: Browser | None = None
         self.context: BrowserContext | None = None
         self.page: Page | None = None
         self._fetched_count = 0
+        self._captured_nav_line: dict[str, Any] | None = None
+        self._last_page_url: str = f"{BASE_URL}/"
 
     def open(self) -> None:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
+        if not self.headless and not os.environ.get("DISPLAY"):
+            logger.warning("无 DISPLAY 环境，强制 headless 模式（容器内不支持有界面）")
+            self.headless = True
         logger.info(
             "启动 Playwright 内置 Chromium headless=%s profile=%s",
             self.headless,
@@ -262,7 +292,7 @@ class HtscFundFetcher:
             "ignore_default_args": ["--enable-automation"],
         }
 
-        # 使用 Playwright 自带的 Chromium（Docker 中安装 chromium-headless-shell，体积最小）
+        # 使用 Playwright 自带 Chromium（Docker 内固定 headless=True）
         self.context = self._pw.chromium.launch_persistent_context(**common_kwargs)
 
         # persistent context 不单独持有 browser 对象
@@ -297,6 +327,38 @@ class HtscFundFetcher:
         self.headless = was_headless
         self.open()
 
+    def _on_nav_line_response(self, fund_id: int, resp: Any) -> None:
+        req = resp.request
+        if req.method != "POST" or "/ajax" not in resp.url or "a=line" not in resp.url:
+            return
+        post_data = req.post_data or ""
+        if f"kid={fund_id}" not in post_data:
+            return
+        if resp.status >= 400:
+            logger.info(
+                "忽略净值响应 status=%s kid=%d post=%s",
+                resp.status,
+                fund_id,
+                post_data[:80],
+            )
+            return
+        try:
+            data = json.loads(resp.text())
+        except json.JSONDecodeError as e:
+            logger.warning("解析自动净值响应 JSON 失败 kid=%d: %s", fund_id, e)
+            return
+        if not isinstance(data, dict) or not data.get("line"):
+            logger.warning("自动净值响应无 line 数据 kid=%d", fund_id)
+            return
+        self._captured_nav_line = data
+        logger.info(
+            "捕获页面自动净值 kid=%d points=%d classes=%d post=%s",
+            fund_id,
+            len(data.get("line") or []),
+            len(data.get("title") or []),
+            post_data[:120],
+        )
+
     def _wait_page_ready(self, page: Page, url: str) -> str:
         """等待 CF 挑战结束并返回 HTML。硬拦快速失败，软挑战多等一会。"""
         html = ""
@@ -304,31 +366,45 @@ class HtscFundFetcher:
             title = page.title()
             html = page.content()
             hard = is_hard_cf_block(html, title)
-            soft = is_blocked_html(html) or "just a moment" in title.lower()
+            ready = has_fund_page_content(html) and not is_cf_challenge_title(title)
+            soft = is_blocked_html(html) or is_cf_challenge_title(title)
             logger.info(
-                "等待页面就绪 [%d] title=%s len=%d hard=%s soft=%s",
+                "等待页面就绪 [%d] title=%s len=%d hard=%s soft=%s ready=%s",
                 i,
                 title,
                 len(html),
                 hard,
                 soft,
+                ready,
             )
             if hard:
                 # Attention Required 不会自动消失，别空转 60 秒
                 raise RuntimeError(
                     f"Cloudflare 硬拦截(Attention Required): {url}"
                 )
-            if not soft and len(html) > 5000:
+            if ready:
+                return html
+            # CF 软挑战页（請稍候/Just a moment）有时 JS 跑不完，但 ajax 仍可成功（见历史日志）
+            if not hard and len(html) > 5000 and i >= 2:
+                logger.warning(
+                    "CF 软挑战未完全通过(title=%s len=%d)，继续尝试抓取",
+                    title,
+                    len(html),
+                )
                 return html
             page.wait_for_timeout(2000)
 
-        if is_blocked_html(html) or "just a moment" in (page.title() or "").lower():
+        if is_hard_cf_block(html) or (
+            is_blocked_html(html) and not is_cf_challenge_title(page.title())
+        ):
             raise RuntimeError(
-                f"Cloudflare 拦截未通过: {url}；可加 --headed 手动验证后重试"
+                f"Cloudflare 拦截未通过: {url}；请加大 --fund-gap 或稍后重试"
             )
         return html
 
-    def _goto_with_retry(self, fund_id: int, locale: str) -> str:
+    def _goto_with_retry(
+        self, fund_id: int, locale: str, *, skip_gap: bool = False
+    ) -> str:
         if not self.page or not self.context:
             raise RuntimeError("fetcher 未 open()")
 
@@ -338,7 +414,7 @@ class HtscFundFetcher:
         for attempt in range(1, self.page_retries + 1):
             try:
                 # 连续抓取限速，降低触发 Attention Required 概率
-                if self._fetched_count > 0 or attempt > 1:
+                if not skip_gap and (self._fetched_count > 0 or attempt > 1):
                     gap = self.fund_gap_sec * (1.5 if attempt > 1 else 1.0)
                     gap += random.uniform(0.5, 2.0)
                     logger.info(
@@ -351,52 +427,178 @@ class HtscFundFetcher:
                     time.sleep(gap)
 
                 logger.info("浏览器打开 %s (attempt=%d/%d)", url, attempt, self.page_retries)
-                # 尽量带上站内 referer，降低“陌生直连”风控
-                referer = (
-                    fund_page_url(DEFAULT_FUND_IDS[0], locale)
-                    if fund_id != DEFAULT_FUND_IDS[0]
-                    else f"{BASE_URL}/"
-                )
-                resp = self.page.goto(
-                    url,
-                    wait_until="domcontentloaded",
-                    timeout=90_000,
-                    referer=referer,
-                )
-                logger.info(
-                    "导航完成 status=%s final_url=%s",
-                    resp.status if resp else None,
-                    self.page.url,
-                )
-                html = self._wait_page_ready(self.page, url)
-                dismiss_disclaimer(self.page)
-                html = self.page.content()
+                self._captured_nav_line = None
+
+                def _capture(resp: Any) -> None:
+                    self._on_nav_line_response(fund_id, resp)
+
+                self.page.on("response", _capture)
+                try:
+                    referer = self._last_page_url
+                    logger.info("导航 referer=%s", referer)
+                    resp = self.page.goto(
+                        url,
+                        wait_until="domcontentloaded",
+                        timeout=90_000,
+                        referer=referer,
+                    )
+                    logger.info(
+                        "导航完成 status=%s final_url=%s",
+                        resp.status if resp else None,
+                        self.page.url,
+                    )
+                    html = self._wait_page_ready(self.page, url)
+                    dismiss_disclaimer(self.page)
+                    # 等 chart 自动 ajax（listener 仍在）
+                    self.page.wait_for_timeout(3000)
+                    html = self.page.content()
+                finally:
+                    self.page.remove_listener("response", _capture)
                 logger.info("页面长度=%d, title=%s", len(html), extract_page_title(html))
-                if is_blocked_html(html):
+                if is_hard_cf_block(html) or is_blocked_html(html):
                     raise RuntimeError("页面仍被 Cloudflare 拦截")
+                if not has_fund_page_content(html):
+                    logger.warning(
+                        "页面无基金 DOM(title=%s)，仍尝试 ajax 净值",
+                        extract_page_title(html),
+                    )
+                self._last_page_url = self.page.url
                 return html
             except Exception as e:
                 last_err = e
                 logger.error("打开页面失败 attempt=%d: %s", attempt, e)
                 if attempt < self.page_retries:
-                    # 硬拦：重启浏览器再试
-                    try:
-                        self.restart()
-                    except Exception as re_err:
-                        logger.error("重启浏览器失败: %s", re_err)
-                    backoff = 10.0 * attempt + random.uniform(2.0, 5.0)
+                    if "硬拦截" in str(e):
+                        try:
+                            self.restart()
+                        except Exception as re_err:
+                            logger.error("重启浏览器失败: %s", re_err)
+                    backoff = 15.0 * attempt + random.uniform(3.0, 8.0)
                     logger.info("退避等待 %.1fs 后重试", backoff)
                     time.sleep(backoff)
 
         raise RuntimeError(
-            f"多次重试仍无法打开 {url}: {last_err}；请加 --headed 手动过验证，"
-            f"或加大 --fund-gap（当前 {self.fund_gap_sec}s）"
+            f"多次重试仍无法打开 {url}: {last_err}；请加大 --fund-gap（当前 {self.fund_gap_sec}s）或稍后重试"
         )
 
-    def fetch_page(self, fund_id: int, locale: str) -> str:
-        return self._goto_with_retry(fund_id, locale)
+    def fetch_page(self, fund_id: int, locale: str, *, skip_gap: bool = False) -> str:
+        return self._goto_with_retry(fund_id, locale, skip_gap=skip_gap)
 
-    def fetch_nav_line(
+    def _set_nav_date_inputs(self, start: str, end: str) -> None:
+        if not self.page:
+            raise RuntimeError("fetcher 未 open()")
+        for input_id, value in (
+            ("FundPerformChartStar", start),
+            ("FundPerformChartEnd", end),
+        ):
+            locator = self.page.locator(f"#{input_id}")
+            if locator.count() == 0:
+                logger.info("未找到日期输入 #%s，跳过", input_id)
+                continue
+            locator.fill(value, timeout=5000)
+            logger.info("设置日期输入 #%s=%s", input_id, value)
+
+    def _find_nav_query_button(self) -> tuple[Any | None, str | None]:
+        if not self.page:
+            raise RuntimeError("fetcher 未 open()")
+        selectors = [
+            "button:has-text('查詢')",
+            "button:has-text('查询')",
+            "input[value='查詢']",
+            "input[value='查询']",
+            "#FundPerformChartSearch",
+            "a:has-text('查詢')",
+        ]
+        for sel in selectors:
+            try:
+                btn = self.page.locator(sel).first
+                if btn.is_visible(timeout=2000):
+                    return btn, sel
+            except Exception as e:
+                logger.debug("净值查询按钮 %s 不可用: %s", sel, e)
+        return None, None
+
+    def _trigger_nav_query_button(self) -> bool:
+        btn, sel = self._find_nav_query_button()
+        if btn is None:
+            logger.info("未找到净值查询按钮")
+            return False
+        logger.info("点击净值查询按钮: %s", sel)
+        btn.click(timeout=5000)
+        return True
+
+    def _fetch_nav_via_page_ui(
+        self,
+        fund_id: int,
+        locale: str,
+        start: str,
+        end: str,
+    ) -> dict[str, Any] | None:
+        """通过页面原生日期+查询按钮触发 ajax?a=line，走站点自己的请求链路。"""
+        if not self.page:
+            raise RuntimeError("fetcher 未 open()")
+
+        page_url = fund_page_url(fund_id, locale)
+        expected_body = f"start={start}&end={end}&kid={fund_id}&ext=_{locale}"
+        logger.info("页面 UI 触发净值查询 body=%s", expected_body)
+
+        self._set_nav_date_inputs(start, end)
+        self.page.wait_for_timeout(500)
+
+        btn, sel = self._find_nav_query_button()
+        if btn is None:
+            logger.info("无查询按钮，跳过 UI 触发")
+            return None
+
+        try:
+            with self.page.expect_response(
+                lambda r: (
+                    "/ajax" in r.url
+                    and "a=line" in r.url
+                    and r.request.method == "POST"
+                    and r.request.post_data is not None
+                    and f"kid={fund_id}" in r.request.post_data
+                ),
+                timeout=30_000,
+            ) as resp_info:
+                logger.info("点击净值查询按钮: %s", sel)
+                btn.click(timeout=5000)
+            resp = resp_info.value
+        except Exception as e:
+            logger.warning("等待页面 UI 净值响应超时/失败: %s", e)
+            return None
+
+        status = resp.status
+        text = resp.text()
+        logger.info(
+            "页面 UI 净值 API status=%s body_len=%d referer=%s post=%s",
+            status,
+            len(text),
+            page_url,
+            (resp.request.post_data or "")[:120],
+        )
+        if status >= 400:
+            logger.error("页面 UI 净值 API 失败 body(前500)=%s", text[:500])
+            return None
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            logger.error("页面 UI 净值 API 非 JSON body(前500)=%s", text[:500])
+            return None
+
+        if not isinstance(data, dict):
+            logger.error("页面 UI 净值 API 返回非对象: %s", type(data))
+            return None
+
+        logger.info(
+            "页面 UI 净值 API 返回 %d 个交易日, %d 个份额类别",
+            len(data.get("line") or []),
+            len(data.get("title") or []),
+        )
+        return data
+
+    def _fetch_nav_via_js_fetch(
         self,
         fund_id: int,
         locale: str,
@@ -409,18 +611,18 @@ class HtscFundFetcher:
         page_url = fund_page_url(fund_id, locale)
         body = f"start={start}&end={end}&kid={fund_id}&ext=_{locale}"
         ajax_url = f"{BASE_URL}/ajax?a=line"
-        logger.info("页面内 fetch POST %s body=%s", ajax_url, body)
+        logger.info("页面内 fetch POST %s body=%s referer=%s", ajax_url, body, page_url)
 
-        # 必须走页面 JS fetch，才能带上浏览器 TLS/Cookie 过 CF；
-        # context.request 会被 Cloudflare 403。
         result = self.page.evaluate(
-            """async ({ajaxUrl, body}) => {
+            """async ({ajaxUrl, body, referer, origin}) => {
                 const resp = await fetch(ajaxUrl, {
                     method: 'POST',
                     headers: {
-                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
                         'X-Requested-With': 'XMLHttpRequest',
                         'Accept': 'application/json, text/javascript, */*; q=0.01',
+                        'Referer': referer,
+                        'Origin': origin,
                     },
                     body,
                     credentials: 'include',
@@ -428,35 +630,94 @@ class HtscFundFetcher:
                 const text = await resp.text();
                 return { status: resp.status, text };
             }""",
-            {"ajaxUrl": ajax_url, "body": body},
+            {
+                "ajaxUrl": ajax_url,
+                "body": body,
+                "referer": page_url,
+                "origin": BASE_URL,
+            },
         )
         status = result.get("status")
         text = result.get("text") or ""
         logger.info(
-            "净值 API status=%s body_len=%d referer=%s",
+            "JS fetch 净值 API status=%s body_len=%d referer=%s",
             status,
             len(text),
             page_url,
         )
         if status >= 400:
-            logger.error("净值 API 失败 body(前500)=%s", text[:500])
+            logger.error("JS fetch 净值 API 失败 body(前500)=%s", text[:500])
             raise RuntimeError(f"净值 API HTTP {status}")
 
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
-            logger.error("净值 API 非 JSON body(前500)=%s", text[:500])
+            logger.error("JS fetch 净值 API 非 JSON body(前500)=%s", text[:500])
             raise
 
         if not isinstance(data, dict):
             raise RuntimeError(f"净值 API 返回非对象: {type(data)}")
 
         logger.info(
-            "净值 API 返回 %d 个交易日, %d 个份额类别",
+            "JS fetch 净值 API 返回 %d 个交易日, %d 个份额类别",
             len(data.get("line") or []),
             len(data.get("title") or []),
         )
         return data
+
+    def fetch_nav_line(
+        self,
+        fund_id: int,
+        locale: str,
+        start: str,
+        end: str,
+    ) -> dict[str, Any]:
+        if not self.page:
+            raise RuntimeError("fetcher 未 open()")
+
+        if self._captured_nav_line:
+            data = self._captured_nav_line
+            self._captured_nav_line = None
+            logger.info(
+                "使用页面加载期间捕获的净值数据 points=%d",
+                len(data.get("line") or []),
+            )
+            return data
+
+        last_err: Exception | None = None
+        for attempt in range(1, self.nav_retries + 1):
+            if attempt > 1:
+                wait_sec = 5.0 * attempt + random.uniform(1.0, 2.0)
+                logger.info(
+                    "净值 API 第 %d/%d 次重试，等待 %.1fs",
+                    attempt,
+                    self.nav_retries,
+                    wait_sec,
+                )
+                time.sleep(wait_sec)
+                if attempt == self.nav_retries:
+                    logger.info("净值 API 最后一次重试，刷新基金页 f=%d", fund_id)
+                    self.fetch_page(fund_id, locale, skip_gap=True)
+                    if self._captured_nav_line:
+                        data = self._captured_nav_line
+                        self._captured_nav_line = None
+                        logger.info(
+                            "刷新后捕获净值 points=%d",
+                            len(data.get("line") or []),
+                        )
+                        return data
+
+            data = self._fetch_nav_via_page_ui(fund_id, locale, start, end)
+            if data is not None:
+                return data
+
+            try:
+                return self._fetch_nav_via_js_fetch(fund_id, locale, start, end)
+            except Exception as e:
+                last_err = e
+                logger.error("净值 API attempt=%d 失败: %s", attempt, e)
+
+        raise RuntimeError(f"净值 API 多次重试仍失败: {last_err}")
 
     def fetch_fund(
         self,
@@ -535,6 +796,104 @@ def save_fund_data(data: dict[str, Any], output: Path | None, fund_id: int) -> P
     out_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     logger.info("已保存: %s", out_path)
     return out_path
+
+
+def load_fetch_state() -> dict[str, Any]:
+    if not FETCH_STATE_PATH.exists():
+        return {}
+    try:
+        data = json.loads(FETCH_STATE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning("读取 fetch_state 失败，忽略: %s", e)
+        return {}
+
+
+def save_fetch_state(failed_ids: list[int], success_ids: list[int]) -> None:
+    FETCH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    state = {
+        "failed_ids": failed_ids,
+        "success_ids": success_ids,
+        "last_run_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    FETCH_STATE_PATH.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    logger.info(
+        "已更新 fetch_state failed=%s success=%s",
+        failed_ids or "无",
+        success_ids or "无",
+    )
+
+
+def build_fund_order(explicit_fund_ids: list[int] | None) -> list[int]:
+    """默认抓取顺序：上次失败的基金优先，再抓其余默认基金。"""
+    if explicit_fund_ids:
+        return explicit_fund_ids
+
+    state = load_fetch_state()
+    prev_failed = [
+        fid for fid in state.get("failed_ids", []) if fid in DEFAULT_FUND_IDS
+    ]
+    order: list[int] = []
+    seen: set[int] = set()
+    for fid in prev_failed + DEFAULT_FUND_IDS:
+        if fid not in seen:
+            order.append(fid)
+            seen.add(fid)
+    if prev_failed:
+        logger.info(
+            "上次失败 fund_ids=%s，本轮优先抓取顺序: %s",
+            prev_failed,
+            order,
+        )
+    return order
+
+
+def load_fund_cache() -> dict[int, dict[str, Any]]:
+    """从 funds.json / fund_{id}.json 加载已有成功数据。"""
+    cache: dict[int, dict[str, Any]] = {}
+
+    combined_path = OUTPUT_DIR / "funds.json"
+    if combined_path.exists():
+        try:
+            items = json.loads(combined_path.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("fund_id"), int):
+                        cache[item["fund_id"]] = item
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("读取 funds.json 失败: %s", e)
+
+    for fund_id in DEFAULT_FUND_IDS:
+        if fund_id in cache:
+            continue
+        path = OUTPUT_DIR / f"fund_{fund_id}.json"
+        if not path.exists():
+            continue
+        try:
+            item = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(item, dict) and item.get("fund_id") == fund_id:
+                cache[fund_id] = item
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("读取 %s 失败: %s", path, e)
+
+    return cache
+
+
+def merge_fund_outputs(new_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """合并本轮新数据与历史缓存，保证 funds.json 尽量包含全部默认基金。"""
+    cache = load_fund_cache()
+    for item in new_data:
+        fund_id = item.get("fund_id")
+        if isinstance(fund_id, int):
+            cache[fund_id] = item
+
+    merged = [cache[fid] for fid in DEFAULT_FUND_IDS if fid in cache]
+    stale = [fid for fid in DEFAULT_FUND_IDS if fid not in cache]
+    if stale:
+        logger.warning("funds.json 仍缺少历史未抓到的基金: %s", stale)
+    return merged
 
 
 def _post_sync_json(client: httpx.Client, sync_url: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -627,26 +986,29 @@ def run_fetch_job(
     headless: bool = True,
     fund_gap_sec: float = DEFAULT_FUND_GAP_SEC,
     page_retries: int = DEFAULT_PAGE_RETRIES,
+    nav_retries: int = DEFAULT_NAV_RETRIES,
 ) -> int:
     """执行一次抓取（可选同步），返回进程 exit code。"""
-    fund_ids = fund_ids if fund_ids else DEFAULT_FUND_IDS
+    fund_ids = build_fund_order(fund_ids)
     if output and len(fund_ids) > 1:
         logger.error("--output 仅支持单基金抓取，请去掉 --output 或只指定一个 --fund")
         return 4
 
     logger.info(
-        "计划连续抓取基金: %s, sync=%s, headless=%s, fund_gap=%.1fs, retries=%d",
+        "计划连续抓取基金: %s, sync=%s, headless=%s, fund_gap=%.1fs, page_retries=%d, nav_retries=%d",
         fund_ids,
         not no_sync,
         headless,
         fund_gap_sec,
         page_retries,
+        nav_retries,
     )
 
     fetcher = HtscFundFetcher(
         headless=headless,
         fund_gap_sec=fund_gap_sec,
         page_retries=page_retries,
+        nav_retries=nav_retries,
     )
     all_data: list[dict[str, Any]] = []
     failed_ids: list[int] = []
@@ -687,17 +1049,23 @@ def run_fetch_job(
 
     if not all_data:
         logger.error("未抓取到任何基金数据，跳过同步 failed=%s", failed_ids)
+        save_fetch_state(failed_ids, [])
         return exit_code or 5
+
+    success_ids = [d["fund_id"] for d in all_data if isinstance(d.get("fund_id"), int)]
+    save_fetch_state(failed_ids, success_ids)
 
     combined_path = OUTPUT_DIR / "funds.json"
     combined_path.parent.mkdir(parents=True, exist_ok=True)
+    merged_data = merge_fund_outputs(all_data)
     combined_path.write_text(
-        json.dumps(all_data, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(merged_data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     logger.info(
-        "合并输出: %s (成功 %d 个, 失败 %s)",
+        "合并输出: %s (本轮成功 %d 个, 合并后 %d 个, 失败 %s)",
         combined_path,
         len(all_data),
+        len(merged_data),
         failed_ids or "无",
     )
 
@@ -721,7 +1089,7 @@ def run_fetch_job(
 
     if failed_ids:
         logger.error(
-            "部分完成: 已同步 %d 个基金，失败 fund_ids=%s；可稍后单独重跑失败项",
+            "部分完成: 已同步 %d 个基金，失败 fund_ids=%s；下轮将优先重试失败项",
             len(all_data),
             failed_ids,
         )
@@ -759,7 +1127,7 @@ def main() -> None:
     parser.add_argument(
         "--headed",
         action="store_true",
-        help="有界面模式（Cloudflare 需手动验证时用）",
+        help="有界面模式（仅本机有 DISPLAY 时可用，Docker 内无效）",
     )
     parser.add_argument(
         "--fund-gap",
@@ -772,6 +1140,12 @@ def main() -> None:
         type=int,
         default=DEFAULT_PAGE_RETRIES,
         help=f"单基金页面打开失败重试次数，默认 {DEFAULT_PAGE_RETRIES}",
+    )
+    parser.add_argument(
+        "--nav-retries",
+        type=int,
+        default=DEFAULT_NAV_RETRIES,
+        help=f"净值 API 失败重试次数，默认 {DEFAULT_NAV_RETRIES}",
     )
     args = parser.parse_args()
 
@@ -786,6 +1160,7 @@ def main() -> None:
         headless=not args.headed,
         fund_gap_sec=args.fund_gap,
         page_retries=args.retries,
+        nav_retries=args.nav_retries,
     )
     sys.exit(exit_code)
 

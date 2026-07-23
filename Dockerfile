@@ -1,4 +1,4 @@
-# 华泰基金定时抓取 — 使用 Playwright 最小浏览器 chromium-headless-shell
+# 华泰基金定时抓取 — Playwright chromium-headless-shell（容器内固定 headless=True）
 FROM python:3.13-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -15,7 +15,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev
 
-# 只安装体积最小的 headless-shell 及其系统依赖（不依赖本机 Chrome）
+# 安装 headless-shell 及其系统依赖（容器内固定 headless，不用 headed）
 RUN uv run playwright install-deps chromium-headless-shell \
     && uv run playwright install chromium-headless-shell
 

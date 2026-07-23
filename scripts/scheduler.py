@@ -49,6 +49,7 @@ def _scheduled_job(
     no_sync: bool,
     fund_gap: float,
     retries: int,
+    nav_retries: int,
 ) -> None:
     logger.info("===== 定时任务开始 =====")
     exit_code = run_fetch_job(
@@ -57,6 +58,7 @@ def _scheduled_job(
         headless=True,
         fund_gap_sec=fund_gap,
         page_retries=retries,
+        nav_retries=nav_retries,
     )
     if exit_code == 0:
         logger.info("===== 定时任务成功完成 =====")
@@ -87,7 +89,7 @@ def main() -> None:
     parser.add_argument(
         "--fund-gap",
         type=float,
-        default=float(os.environ.get("FUND_GAP_SEC", "8")),
+        default=float(os.environ.get("FUND_GAP_SEC", "20")),
         help="连续抓取基金间隔秒数",
     )
     parser.add_argument(
@@ -97,6 +99,12 @@ def main() -> None:
         help="单基金页面打开失败重试次数",
     )
     parser.add_argument(
+        "--nav-retries",
+        type=int,
+        default=int(os.environ.get("NAV_RETRIES", "3")),
+        help="净值 API 失败重试次数",
+    )
+    parser.add_argument(
         "--run-once",
         action="store_true",
         help="只执行一次抓取后退出（不启动调度）",
@@ -104,11 +112,12 @@ def main() -> None:
     args = parser.parse_args()
 
     logger.info(
-        "调度配置 interval=%.1fh sync=%s fund_gap=%.1fs retries=%d",
+        "调度配置 interval=%.1fh sync=%s fund_gap=%.1fs page_retries=%d nav_retries=%d",
         args.interval_hours,
         not args.no_sync,
         args.fund_gap,
         args.retries,
+        args.nav_retries,
     )
 
     if args.run_once:
@@ -118,6 +127,7 @@ def main() -> None:
             headless=True,
             fund_gap_sec=args.fund_gap,
             page_retries=args.retries,
+            nav_retries=args.nav_retries,
         )
         sys.exit(exit_code)
 
@@ -137,6 +147,7 @@ def main() -> None:
             "no_sync": args.no_sync,
             "fund_gap": args.fund_gap,
             "retries": args.retries,
+            "nav_retries": args.nav_retries,
         },
     )
 
@@ -146,6 +157,7 @@ def main() -> None:
         no_sync=args.no_sync,
         fund_gap=args.fund_gap,
         retries=args.retries,
+        nav_retries=args.nav_retries,
     )
 
     logger.info("调度器已启动，每 %.1f 小时执行一次", args.interval_hours)

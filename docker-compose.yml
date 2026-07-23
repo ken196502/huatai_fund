@@ -6,8 +6,9 @@ services:
     environment:
       TZ: Asia/Hong_Kong
       FETCH_INTERVAL_HOURS: "2"
+      FUND_GAP_SEC: "20"
       # SYNC_URL: "https://opsz.tfisec.cn/publicfundadmin/cms/task/syncHtProductInfo?token=xxx"
-      # FUND_GAP_SEC: "8"
       # PAGE_RETRIES: "3"
+      # NAV_RETRIES: "3"
     volumes:
       - ./output:/app/output
