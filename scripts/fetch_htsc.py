@@ -6,7 +6,7 @@
   - POST https://am.htsc.com.hk/ajax?a=line              → 净值走势 JSON
 
 站点有 Cloudflare 挑战，纯 httpx 会 403；Docker 内固定 headless + chromium-headless-shell。
-抓取完成后默认 POST 同步到内部接口 syncHtProductInfo。
+抓取完成后默认逐个 POST 同步到内部接口 syncHtProductInfo（抓一个同步一个）。
 
 用法:
   uv run python scripts/fetch_htsc.py                    # 连续抓取，失败项下轮优先
@@ -809,10 +809,16 @@ def load_fetch_state() -> dict[str, Any]:
         return {}
 
 
-def save_fetch_state(failed_ids: list[int], success_ids: list[int]) -> None:
+def save_fetch_state(
+    failed_ids: list[int],
+    success_ids: list[int],
+    sync_failed_ids: list[int] | None = None,
+) -> None:
     FETCH_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    sync_failed = sync_failed_ids or []
     state = {
         "failed_ids": failed_ids,
+        "sync_failed_ids": sync_failed,
         "success_ids": success_ids,
         "last_run_at": datetime.now().isoformat(timespec="seconds"),
     }
@@ -820,31 +826,39 @@ def save_fetch_state(failed_ids: list[int], success_ids: list[int]) -> None:
         json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     logger.info(
-        "已更新 fetch_state failed=%s success=%s",
+        "已更新 fetch_state 抓取失败=%s 同步失败=%s 抓取成功=%s",
         failed_ids or "无",
+        sync_failed or "无",
         success_ids or "无",
     )
 
 
 def build_fund_order(explicit_fund_ids: list[int] | None) -> list[int]:
-    """默认抓取顺序：上次失败的基金优先，再抓其余默认基金。"""
+    """默认抓取顺序：上次抓取/同步失败的基金优先，再抓其余默认基金。"""
     if explicit_fund_ids:
         return explicit_fund_ids
 
     state = load_fetch_state()
-    prev_failed = [
+    prev_fetch_failed = [
         fid for fid in state.get("failed_ids", []) if fid in DEFAULT_FUND_IDS
     ]
+    prev_sync_failed = [
+        fid
+        for fid in state.get("sync_failed_ids", [])
+        if fid in DEFAULT_FUND_IDS and fid not in prev_fetch_failed
+    ]
+    priority = prev_fetch_failed + prev_sync_failed
     order: list[int] = []
     seen: set[int] = set()
-    for fid in prev_failed + DEFAULT_FUND_IDS:
+    for fid in priority + DEFAULT_FUND_IDS:
         if fid not in seen:
             order.append(fid)
             seen.add(fid)
-    if prev_failed:
+    if priority:
         logger.info(
-            "上次失败 fund_ids=%s，本轮优先抓取顺序: %s",
-            prev_failed,
+            "上轮待重试 抓取失败=%s 同步失败=%s，本轮优先顺序: %s",
+            prev_fetch_failed or "无",
+            prev_sync_failed or "无",
             order,
         )
     return order
@@ -1012,35 +1026,70 @@ def run_fetch_job(
     )
     all_data: list[dict[str, Any]] = []
     failed_ids: list[int] = []
+    sync_failed_ids: list[int] = []
+    synced_ids: list[int] = []
     exit_code = 0
 
     try:
         fetcher.open()
-        for idx, fund_id in enumerate(fund_ids, start=1):
-            logger.info("===== [%d/%d] 抓取基金 f=%d =====", idx, len(fund_ids), fund_id)
-            try:
-                data = fetcher.fetch_fund(
-                    fund_id=fund_id,
-                    locale=locale,
-                    start=start,
-                    end=end,
-                )
-            except Exception:
-                logger.exception("基金 f=%d 抓取失败，继续下一个", fund_id)
-                failed_ids.append(fund_id)
-                exit_code = 2
-                continue
+        sync_client: httpx.Client | None = None
+        if not no_sync:
+            sync_client = httpx.Client(timeout=60.0, follow_redirects=True)
+        try:
+            for idx, fund_id in enumerate(fund_ids, start=1):
+                logger.info("===== [%d/%d] 抓取基金 f=%d =====", idx, len(fund_ids), fund_id)
+                try:
+                    data = fetcher.fetch_fund(
+                        fund_id=fund_id,
+                        locale=locale,
+                        start=start,
+                        end=end,
+                    )
+                except Exception:
+                    logger.exception("基金 f=%d 抓取失败，继续下一个", fund_id)
+                    failed_ids.append(fund_id)
+                    exit_code = 2
+                    continue
 
-            all_data.append(data)
-            save_fund_data(data, output, fund_id)
-            print_summary(data)
-            logger.info(
-                "[%d/%d] f=%d 完成, latest_nav=%s",
-                idx,
-                len(fund_ids),
-                fund_id,
-                (data.get("nav") or {}).get("latest_nav"),
-            )
+                all_data.append(data)
+                save_fund_data(data, output, fund_id)
+                print_summary(data)
+                logger.info(
+                    "[%d/%d] f=%d 抓取完成, latest_nav=%s",
+                    idx,
+                    len(fund_ids),
+                    fund_id,
+                    (data.get("nav") or {}).get("latest_nav"),
+                )
+
+                if no_sync:
+                    continue
+
+                assert sync_client is not None
+                logger.info("[%d/%d] f=%d 开始同步 API", idx, len(fund_ids), fund_id)
+                try:
+                    _post_sync_json(sync_client, sync_url, data)
+                except httpx.HTTPError:
+                    logger.exception("基金 f=%d 同步 HTTP 失败，继续下一个", fund_id)
+                    sync_failed_ids.append(fund_id)
+                    exit_code = 6
+                    continue
+                except RuntimeError:
+                    logger.exception("基金 f=%d 同步业务失败，继续下一个", fund_id)
+                    sync_failed_ids.append(fund_id)
+                    exit_code = 7
+                    continue
+                except json.JSONDecodeError:
+                    logger.exception("基金 f=%d 同步返回非 JSON，继续下一个", fund_id)
+                    sync_failed_ids.append(fund_id)
+                    exit_code = 8
+                    continue
+
+                synced_ids.append(fund_id)
+                logger.info("[%d/%d] f=%d 抓取并同步完成", idx, len(fund_ids), fund_id)
+        finally:
+            if sync_client is not None:
+                sync_client.close()
     except Exception:
         logger.exception("抓取流程异常")
         exit_code = 1
@@ -1048,12 +1097,12 @@ def run_fetch_job(
         fetcher.close()
 
     if not all_data:
-        logger.error("未抓取到任何基金数据，跳过同步 failed=%s", failed_ids)
-        save_fetch_state(failed_ids, [])
+        logger.error("未抓取到任何基金数据 failed=%s", failed_ids)
+        save_fetch_state(failed_ids, [], sync_failed_ids)
         return exit_code or 5
 
     success_ids = [d["fund_id"] for d in all_data if isinstance(d.get("fund_id"), int)]
-    save_fetch_state(failed_ids, success_ids)
+    save_fetch_state(failed_ids, success_ids, sync_failed_ids)
 
     combined_path = OUTPUT_DIR / "funds.json"
     combined_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1062,36 +1111,28 @@ def run_fetch_job(
         json.dumps(merged_data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     logger.info(
-        "合并输出: %s (本轮成功 %d 个, 合并后 %d 个, 失败 %s)",
+        "合并输出: %s (本轮抓取 %d 个, 合并后 %d 个, 抓取失败 %s, 同步成功 %s, 同步失败 %s)",
         combined_path,
         len(all_data),
         len(merged_data),
         failed_ids or "无",
+        synced_ids or ("无" if not no_sync else "跳过"),
+        sync_failed_ids or "无",
     )
 
     if no_sync:
-        logger.info("no_sync 已指定，跳过同步接口")
+        logger.info("no_sync 已指定，未调用同步接口")
         if failed_ids:
             return exit_code or 2
         return 0
 
-    try:
-        sync_product_info(all_data, sync_url)
-    except httpx.HTTPError:
-        logger.exception("同步接口 HTTP 失败")
-        return 6
-    except RuntimeError as e:
-        logger.error("%s", e)
-        return 7
-    except json.JSONDecodeError:
-        logger.exception("同步接口返回非 JSON")
-        return 8
-
-    if failed_ids:
+    if failed_ids or sync_failed_ids:
         logger.error(
-            "部分完成: 已同步 %d 个基金，失败 fund_ids=%s；下轮将优先重试失败项",
+            "部分完成: 抓取成功 %d 个, 同步成功 %d 个; 抓取失败=%s 同步失败=%s",
             len(all_data),
-            failed_ids,
+            len(synced_ids),
+            failed_ids or "无",
+            sync_failed_ids or "无",
         )
         return exit_code or 2
 
