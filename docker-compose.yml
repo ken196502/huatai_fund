@@ -1,0 +1,13 @@
+services:
+  huatai-fund-fetcher:
+    build: .
+    container_name: huatai-fund-fetcher
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Hong_Kong
+      FETCH_INTERVAL_HOURS: "2"
+      # SYNC_URL: "https://opsz.tfisec.cn/publicfundadmin/cms/task/syncHtProductInfo?token=xxx"
+      # FUND_GAP_SEC: "8"
+      # PAGE_RETRIES: "3"
+    volumes:
+      - ./output:/app/output
