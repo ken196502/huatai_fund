@@ -4,7 +4,8 @@ FROM python:3.13-slim-bookworm
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    TZ=Asia/Hong_Kong
+    TZ=Asia/Hong_Kong \
+    HTSC_BROWSER=playwright-chromium
 
 WORKDIR /app
 

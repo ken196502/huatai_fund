@@ -5,7 +5,9 @@
   - GET  https://am.htsc.com.hk/?f={fund_id}&l={locale}  → 基金信息 + 累积回报表
   - POST https://am.htsc.com.hk/ajax?a=line              → 净值走势 JSON
 
-站点有 Cloudflare 挑战，纯 httpx 会 403；Docker 内固定 headless + chromium-headless-shell。
+站点有 Cloudflare 挑战，纯 httpx 会 403；默认用本机 Chrome，缺失时回退本机 Edge。
+默认有界面模式，需人工过 CF 时发企微通知（WECHAT_WEBHOOK_KEY 可覆盖默认 key）。
+Docker 内仍可用 HTSC_BROWSER=playwright-chromium 走内置 chromium-headless-shell。
 抓取完成后默认逐个 POST 同步到内部接口 syncHtProductInfo（抓一个同步一个）。
 
 用法:
@@ -14,6 +16,7 @@
   uv run python scripts/fetch_htsc.py --fund 1 2 5
   uv run python scripts/fetch_htsc.py --no-sync          # 只抓取不上传
   uv run python scripts/fetch_htsc.py --fund-gap 20      # 基金间隔秒数，防 CF 硬拦
+  uv run python scripts/fetch_htsc.py --headless         # 无界面（遇 CF 无法人工验证）
   uv run python scripts/fetch_htsc.py --fund 5 --start 2025-01-01 --end 2026-07-07
 """
 
@@ -25,6 +28,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import sys
 import time
 from datetime import date, datetime
@@ -65,6 +69,15 @@ HEADERS = {
 DEFAULT_FUND_GAP_SEC = 20.0
 DEFAULT_PAGE_RETRIES = 3
 DEFAULT_NAV_RETRIES = 3
+# CF 挑战出现后必须冷却并重建会话；在挑战页上继续 POST 只会再吃 403
+DEFAULT_CF_COOLDOWN_SEC = 90.0
+CF_SOFT_WAIT_SEC = 30.0
+# 有界面模式留足时间让玩家手动完成 Cloudflare 验证
+CF_HEADED_WAIT_SEC = 180.0
+
+# 需要手动过 CF 时发企微通知；可用环境变量 WECHAT_WEBHOOK_KEY 覆盖
+DEFAULT_WEBHOOK_KEY = "REPLACE_WITH_WEBHOOK_KEY"
+CF_NOTIFY_INTERVAL_SEC = 60.0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,6 +85,191 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+
+
+class CfChallengeError(RuntimeError):
+    """站点返回 Cloudflare 挑战/拦截（403），需冷却后重建浏览器会话。"""
+
+
+def send_wechat_text(text: str, key: str | None = None) -> None:
+    """发送企微机器人文本通知；失败只告警，不影响抓取主流程。"""
+    webhook_key = key or os.environ.get("WECHAT_WEBHOOK_KEY") or DEFAULT_WEBHOOK_KEY
+    url = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={webhook_key}"
+    try:
+        resp = httpx.post(
+            url,
+            json={"msgtype": "text", "text": {"content": text}},
+            timeout=10.0,
+        )
+        data = resp.json()
+        if data.get("errcode") != 0:
+            logger.warning("企微通知失败 errcode=%s errmsg=%s", data.get("errcode"), data.get("errmsg"))
+        else:
+            logger.info("企微通知已发送")
+    except Exception as e:
+        logger.warning("企微通知异常: %s", e)
+
+
+def _first_existing(candidates: list[Path | str | None]) -> Path | None:
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate).expanduser()
+        if path.is_file():
+            return path.resolve()
+    return None
+
+
+def _which(names: tuple[str, ...]) -> Path | None:
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            path = _first_existing([found])
+            if path:
+                return path
+    return None
+
+
+def _win_registry_app_path(exe_name: str) -> Path | None:
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        key_path = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+        try:
+            with winreg.OpenKey(hive, key_path) as key:
+                raw, _ = winreg.QueryValueEx(key, "")
+        except OSError:
+            continue
+        if raw:
+            found = _first_existing([str(raw).strip('"')])
+            if found:
+                return found
+    return None
+
+
+def _win_browser_from_uninstall(display_marker: str, exe_name: str) -> Path | None:
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    uninstall_subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (0, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, uninstall_subkey, 0, winreg.KEY_READ | view) as parent:
+                    index = 0
+                    while True:
+                        try:
+                            child_name = winreg.EnumKey(parent, index)
+                        except OSError:
+                            break
+                        index += 1
+                        try:
+                            with winreg.OpenKey(parent, child_name) as child:
+                                try:
+                                    display_name, _ = winreg.QueryValueEx(child, "DisplayName")
+                                except OSError:
+                                    continue
+                                if display_marker not in str(display_name).lower():
+                                    continue
+                                for value_name in ("InstallLocation", "DisplayIcon"):
+                                    try:
+                                        raw, _ = winreg.QueryValueEx(child, value_name)
+                                    except OSError:
+                                        continue
+                                    if not raw:
+                                        continue
+                                    text = str(raw).strip('"').split(",")[0].strip('"')
+                                    candidate = Path(text)
+                                    if candidate.is_dir():
+                                        candidate = candidate / exe_name
+                                    found = _first_existing([candidate])
+                                    if found:
+                                        return found
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    return None
+
+
+def find_local_browser(kind: str) -> Path | None:
+    """定位本机浏览器可执行文件；找不到返回 None。"""
+    pf = os.environ.get("ProgramFiles")
+    pf86 = os.environ.get("ProgramFiles(x86)")
+    local = os.environ.get("LOCALAPPDATA")
+
+    if kind == "chrome":
+        names = ("chrome", "chrome.exe", "google-chrome", "google-chrome-stable")
+        known = [
+            Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe" if pf else None,
+            Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe" if pf86 else None,
+            Path(local) / "Google" / "Chrome" / "Application" / "chrome.exe" if local else None,
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path("/opt/google/chrome/chrome"),
+        ]
+        registry = _win_registry_app_path("chrome.exe")
+    elif kind == "edge":
+        names = ("msedge", "msedge.exe", "microsoft-edge", "microsoft-edge-stable")
+        known = [
+            Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe" if pf else None,
+            Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe" if pf86 else None,
+            Path(local) / "Microsoft" / "Edge" / "Application" / "msedge.exe" if local else None,
+            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            Path("/opt/microsoft/msedge/msedge"),
+        ]
+        registry = _win_registry_app_path("msedge.exe") or _win_browser_from_uninstall(
+            "microsoft edge", "msedge.exe"
+        )
+    else:
+        raise ValueError(f"未知浏览器类型: {kind}")
+
+    return _first_existing([*known, registry]) or _which(names)
+
+
+def _edge_user_agent() -> str:
+    if sys.platform == "win32":
+        platform_token = "Windows NT 10.0; Win64; x64"
+    elif sys.platform == "darwin":
+        platform_token = "Macintosh; Intel Mac OS X 10_15_7"
+    else:
+        platform_token = "X11; Linux x86_64"
+    return (
+        f"Mozilla/5.0 ({platform_token}) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+    )
+
+
+def resolve_browser_choice(base_profile_dir: Path) -> tuple[str, Path | None, Path]:
+    """默认本机 Chrome，缺失时回退本机 Edge；Docker 走显式内置 Chromium。"""
+    mode = os.environ.get("HTSC_BROWSER", "auto").strip().lower()
+
+    if mode in {"playwright-chromium", "bundled-chromium"}:
+        return "playwright-chromium", None, base_profile_dir
+    if mode in {"chrome", "edge"}:
+        executable = find_local_browser(mode)
+        if not executable:
+            raise RuntimeError(f"HTSC_BROWSER={mode} 但本机未找到 {mode} 可执行文件")
+        profile = base_profile_dir if mode == "chrome" else Path(f"{base_profile_dir}-edge")
+        return mode, executable, profile
+    if mode != "auto":
+        raise RuntimeError("HTSC_BROWSER 只支持 auto/chrome/edge/playwright-chromium")
+
+    chrome = find_local_browser("chrome")
+    if chrome:
+        return "chrome", chrome, base_profile_dir
+
+    edge = find_local_browser("edge")
+    if edge:
+        logger.warning("本机未找到 Chrome，回退本机 Edge: %s", edge)
+        return "edge", edge, Path(f"{base_profile_dir}-edge")
+
+    raise RuntimeError(
+        "本机既未找到 Chrome 也未找到 Edge；请安装其一，"
+        "或显式设置 HTSC_BROWSER=playwright-chromium 使用 Playwright 内置 Chromium"
+    )
 
 
 def fund_page_url(fund_id: int, locale: str) -> str:
@@ -218,6 +416,41 @@ def is_hard_cf_block(html: str, title: str | None = None) -> bool:
     return "attention required" in t or "you have been blocked" in lower
 
 
+def is_cf_challenge_html(html: str) -> bool:
+    """识别软挑战页（ Just a moment / 請稍候 ）及 403 挑战响应体。"""
+    lower = html.lower()
+    return (
+        is_cf_challenge_title(extract_page_title(html))
+        or "challenges.cloudflare.com" in lower
+        or "__cf_chl" in lower
+        or "cf-mitigated" in lower
+    )
+
+
+def read_page_state(page: Page) -> tuple[str, str]:
+    """读取 (title, html)，容忍 CF 验证通过后重定向期间的导航竞态。"""
+    last_err: Exception | None = None
+    for _ in range(10):
+        try:
+            title = page.title()
+            html = page.content()
+            return title, html
+        except Exception as e:
+            msg = str(e).lower()
+            if (
+                "navigating" in msg
+                or "changing the content" in msg
+                or "execution context was destroyed" in msg
+                or "navigation" in msg
+            ):
+                last_err = e
+                logger.debug("页面正在导航，稍后重读: %s", e)
+                page.wait_for_timeout(500)
+                continue
+            raise
+    raise RuntimeError(f"页面持续导航，无法读取内容: {last_err}")
+
+
 def dismiss_disclaimer(page: Page) -> None:
     """关闭免责声明弹窗。"""
     selectors = [
@@ -242,20 +475,22 @@ def dismiss_disclaimer(page: Page) -> None:
 
 
 class HtscFundFetcher:
-    """用 Playwright 内置 Chromium 过 Cloudflare，再抓页面 HTML + ajax 净值。"""
+    """用本机 Chrome（缺失时 Edge）过 Cloudflare，再抓页面 HTML + ajax 净值。"""
 
     def __init__(
         self,
-        headless: bool = True,
+        headless: bool = False,
         fund_gap_sec: float = DEFAULT_FUND_GAP_SEC,
         page_retries: int = DEFAULT_PAGE_RETRIES,
         nav_retries: int = DEFAULT_NAV_RETRIES,
+        cf_cooldown_sec: float = DEFAULT_CF_COOLDOWN_SEC,
         profile_dir: Path | None = None,
     ) -> None:
         self.headless = headless
         self.fund_gap_sec = fund_gap_sec
         self.page_retries = page_retries
         self.nav_retries = nav_retries
+        self.cf_cooldown_sec = cf_cooldown_sec
         self.profile_dir = profile_dir or BROWSER_PROFILE_DIR
         self._pw = None
         self.browser: Browser | None = None
@@ -264,35 +499,61 @@ class HtscFundFetcher:
         self._fetched_count = 0
         self._captured_nav_line: dict[str, Any] | None = None
         self._last_page_url: str = f"{BASE_URL}/"
+        self._browser_kind: str | None = None
+        self._browser_executable: Path | None = None
+        self._active_profile_dir: Path | None = None
+        self._cf_notified_at: float | None = None
 
     def open(self) -> None:
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        if not self.headless and not os.environ.get("DISPLAY"):
-            logger.warning("无 DISPLAY 环境，强制 headless 模式（容器内不支持有界面）")
+        if self._browser_kind is None:
+            kind, executable, profile_dir = resolve_browser_choice(self.profile_dir)
+            self._browser_kind = kind
+            self._browser_executable = executable
+            self._active_profile_dir = profile_dir
+        else:
+            kind = self._browser_kind
+            executable = self._browser_executable
+            profile_dir = self._active_profile_dir or self.profile_dir
+
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        # 只有 Linux 无图形环境才强制 headless；Windows/macOS 原生支持有界面
+        if (
+            not self.headless
+            and sys.platform.startswith("linux")
+            and not os.environ.get("DISPLAY")
+            and not os.environ.get("WAYLAND_DISPLAY")
+        ):
+            logger.warning("无 DISPLAY/WAYLAND_DISPLAY，强制 headless 模式（容器内不支持有界面）")
             self.headless = True
         logger.info(
-            "启动 Playwright 内置 Chromium headless=%s profile=%s",
+            "启动浏览器 kind=%s headless=%s profile=%s executable=%s",
+            kind,
             self.headless,
-            self.profile_dir,
+            profile_dir,
+            executable or "playwright-builtin",
         )
         self._pw = sync_playwright().start()
 
-        launch_args = [
-            "--disable-blink-features=AutomationControlled",
-            "--disable-dev-shm-usage",
-        ]
         common_kwargs: dict[str, Any] = {
-            "user_data_dir": str(self.profile_dir),
+            "user_data_dir": str(profile_dir),
             "headless": self.headless,
             "locale": "zh-HK",
             "viewport": {"width": 1440, "height": 900},
-            "user_agent": HEADERS["User-Agent"],
             "extra_http_headers": {"Accept-Language": HEADERS["Accept-Language"]},
-            "args": launch_args,
-            "ignore_default_args": ["--enable-automation"],
         }
 
-        # 使用 Playwright 自带 Chromium（Docker 内固定 headless=True）
+        if kind not in {"chrome", "edge", "playwright-chromium"}:
+            raise RuntimeError(f"未知浏览器类型: {kind}")
+        if executable is not None:
+            common_kwargs["executable_path"] = str(executable)
+        common_kwargs["user_agent"] = (
+            _edge_user_agent() if kind == "edge" else HEADERS["User-Agent"]
+        )
+        common_kwargs["args"] = [
+            "--disable-blink-features=AutomationControlled",
+            "--disable-dev-shm-usage",
+        ]
+        common_kwargs["ignore_default_args"] = ["--enable-automation"]
         self.context = self._pw.chromium.launch_persistent_context(**common_kwargs)
 
         # persistent context 不单独持有 browser 对象
@@ -359,15 +620,36 @@ class HtscFundFetcher:
             post_data[:120],
         )
 
+    def _notify_cf(self, reason: str, fund_id: int | None = None) -> None:
+        """需要人工过 CF 时发企微；60 秒内去重，避免重试刷屏。"""
+        if self.headless:
+            return
+        now = time.monotonic()
+        if (
+            self._cf_notified_at is not None
+            and now - self._cf_notified_at < CF_NOTIFY_INTERVAL_SEC
+        ):
+            return
+        self._cf_notified_at = now
+        fund_text = f"基金 f={fund_id}" if fund_id is not None else "基金抓取"
+        text = (
+            f"【华泰基金抓取】需要 Cloudflare 验证\n{fund_text}：{reason}\n"
+            "请在电脑上的 Edge 浏览器窗口手动完成验证，脚本会自动继续。"
+        )
+        logger.info("发送 CF 人工验证企微通知: %s", reason)
+        send_wechat_text(text)
+
     def _wait_page_ready(self, page: Page, url: str) -> str:
-        """等待 CF 挑战结束并返回 HTML。硬拦快速失败，软挑战多等一会。"""
+        """等待真实基金页就绪；挑战页绝不返回给上层继续请求。"""
         html = ""
-        for i in range(20):
-            title = page.title()
-            html = page.content()
+        soft_seen = False
+        wait_budget = CF_HEADED_WAIT_SEC if not self.headless else CF_SOFT_WAIT_SEC
+        wait_sec = 2
+        for i in range(int(wait_budget / wait_sec) + 1):
+            title, html = read_page_state(page)
             hard = is_hard_cf_block(html, title)
             ready = has_fund_page_content(html) and not is_cf_challenge_title(title)
-            soft = is_blocked_html(html) or is_cf_challenge_title(title)
+            soft = is_cf_challenge_html(html) or is_blocked_html(html)
             logger.info(
                 "等待页面就绪 [%d] title=%s len=%d hard=%s soft=%s ready=%s",
                 i,
@@ -379,24 +661,42 @@ class HtscFundFetcher:
             )
             if hard:
                 # Attention Required 不会自动消失，别空转 60 秒
-                raise RuntimeError(
-                    f"Cloudflare 硬拦截(Attention Required): {url}"
-                )
+                raise RuntimeError(f"Cloudflare 硬拦截(Attention Required): {url}")
             if ready:
                 return html
-            # CF 软挑战页（請稍候/Just a moment）有时 JS 跑不完，但 ajax 仍可成功（见历史日志）
-            if not hard and len(html) > 5000 and i >= 2:
+            if soft:
+                # 挑战页上继续 POST 只会再吃 403；有界面模式等用户手动点验证
+                if not soft_seen and not self.headless:
+                    logger.warning(
+                        "检测到 Cloudflare 验证页，请在浏览器窗口手动完成验证（最长等待 %.0fs）",
+                        wait_budget,
+                    )
+                    m = re.search(r"[?&]f=(\d+)", url)
+                    self._notify_cf(
+                        f"页面被拦截，需手动过验证（最长等待 {wait_budget:.0f}s）",
+                        int(m.group(1)) if m else None,
+                    )
+                soft_seen = True
+                if i >= 2 and i % 5 == 0:
+                    logger.warning(
+                        "CF 挑战未完成(title=%s len=%d)，继续等待放行",
+                        title,
+                        len(html),
+                    )
+                page.wait_for_timeout(wait_sec * 1000)
+                continue
+            if len(html) > 5000 and i >= 2:
                 logger.warning(
-                    "CF 软挑战未完全通过(title=%s len=%d)，继续尝试抓取",
+                    "页面无基金 DOM 但非 CF 挑战(title=%s len=%d)，继续尝试抓取",
                     title,
                     len(html),
                 )
                 return html
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(wait_sec * 1000)
 
-        if is_hard_cf_block(html) or (
-            is_blocked_html(html) and not is_cf_challenge_title(page.title())
-        ):
+        if soft_seen:
+            raise CfChallengeError(f"Cloudflare 挑战超时未通过: {url}")
+        if is_hard_cf_block(html) or is_blocked_html(html):
             raise RuntimeError(
                 f"Cloudflare 拦截未通过: {url}；请加大 --fund-gap 或稍后重试"
             )
@@ -417,6 +717,9 @@ class HtscFundFetcher:
                 if not skip_gap and (self._fetched_count > 0 or attempt > 1):
                     gap = self.fund_gap_sec * (1.5 if attempt > 1 else 1.0)
                     gap += random.uniform(0.5, 2.0)
+                    if not self.headless:
+                        # 有界面模式用户就在旁边过验证，不必每次重试干等 90s
+                        gap = min(gap, 10.0)
                     logger.info(
                         "抓取间隔等待 %.1fs (attempt=%d/%d fetched=%d)",
                         gap,
@@ -451,10 +754,12 @@ class HtscFundFetcher:
                     dismiss_disclaimer(self.page)
                     # 等 chart 自动 ajax（listener 仍在）
                     self.page.wait_for_timeout(3000)
-                    html = self.page.content()
+                    _, html = read_page_state(self.page)
                 finally:
                     self.page.remove_listener("response", _capture)
                 logger.info("页面长度=%d, title=%s", len(html), extract_page_title(html))
+                if is_cf_challenge_html(html):
+                    raise CfChallengeError(f"页面仍是 Cloudflare 挑战页: {url}")
                 if is_hard_cf_block(html) or is_blocked_html(html):
                     raise RuntimeError("页面仍被 Cloudflare 拦截")
                 if not has_fund_page_content(html):
@@ -468,15 +773,34 @@ class HtscFundFetcher:
                 last_err = e
                 logger.error("打开页面失败 attempt=%d: %s", attempt, e)
                 if attempt < self.page_retries:
-                    if "硬拦截" in str(e):
+                    cf = isinstance(e, CfChallengeError)
+                    # 有界面模式不要重启浏览器：那会关掉用户正在点验证的窗口
+                    if self.headless and (cf or "硬拦截" in str(e)):
                         try:
                             self.restart()
                         except Exception as re_err:
                             logger.error("重启浏览器失败: %s", re_err)
-                    backoff = 15.0 * attempt + random.uniform(3.0, 8.0)
-                    logger.info("退避等待 %.1fs 后重试", backoff)
+                    if cf:
+                        backoff = self.cf_cooldown_sec * attempt + random.uniform(2.0, 8.0)
+                        if not self.headless:
+                            backoff = min(backoff, 10.0)
+                        logger.warning(
+                            "CF 挑战后冷却 %.1fs 再%s重试",
+                            backoff,
+                            "刷新页面" if not self.headless else "重建会话",
+                        )
+                    else:
+                        backoff = 15.0 * attempt + random.uniform(3.0, 8.0)
+                        if not self.headless:
+                            backoff = min(backoff, 5.0)
+                        logger.info("退避等待 %.1fs 后重试", backoff)
                     time.sleep(backoff)
 
+        if isinstance(last_err, CfChallengeError):
+            raise CfChallengeError(
+                f"多次重试仍被 Cloudflare 挑战: {url}；请稍后重试、加大 --fund-gap，"
+                "或用 --headed 手动通过验证"
+            ) from last_err
         raise RuntimeError(
             f"多次重试仍无法打开 {url}: {last_err}；请加大 --fund-gap（当前 {self.fund_gap_sec}s）或稍后重试"
         )
@@ -579,6 +903,8 @@ class HtscFundFetcher:
         )
         if status >= 400:
             logger.error("页面 UI 净值 API 失败 body(前500)=%s", text[:500])
+            if is_cf_challenge_html(text):
+                logger.warning("页面 UI 净值 API 被 Cloudflare 挑战，需冷却并重建会话")
             return None
 
         try:
@@ -647,11 +973,15 @@ class HtscFundFetcher:
         )
         if status >= 400:
             logger.error("JS fetch 净值 API 失败 body(前500)=%s", text[:500])
+            if is_cf_challenge_html(text):
+                raise CfChallengeError(f"净值 API 被 Cloudflare 挑战 (HTTP {status})")
             raise RuntimeError(f"净值 API HTTP {status}")
 
         try:
             data = json.loads(text)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as e:
+            if is_cf_challenge_html(text):
+                raise CfChallengeError("净值 API 被 Cloudflare 挑战（返回非 JSON 挑战页）") from e
             logger.error("JS fetch 净值 API 非 JSON body(前500)=%s", text[:500])
             raise
 
@@ -687,25 +1017,45 @@ class HtscFundFetcher:
         last_err: Exception | None = None
         for attempt in range(1, self.nav_retries + 1):
             if attempt > 1:
-                wait_sec = 5.0 * attempt + random.uniform(1.0, 2.0)
-                logger.info(
-                    "净值 API 第 %d/%d 次重试，等待 %.1fs",
-                    attempt,
-                    self.nav_retries,
-                    wait_sec,
-                )
+                cf = isinstance(last_err, CfChallengeError)
+                if cf:
+                    wait_sec = self.cf_cooldown_sec * attempt + random.uniform(2.0, 8.0)
+                    if not self.headless:
+                        wait_sec = min(wait_sec, 10.0)
+                    logger.warning(
+                        "净值 API 被 CF 挑战，第 %d/%d 次重试前冷却 %.1fs",
+                        attempt,
+                        self.nav_retries,
+                        wait_sec,
+                    )
+                else:
+                    wait_sec = 5.0 * attempt + random.uniform(1.0, 2.0)
+                    logger.info(
+                        "净值 API 第 %d/%d 次重试，等待 %.1fs",
+                        attempt,
+                        self.nav_retries,
+                        wait_sec,
+                    )
                 time.sleep(wait_sec)
-                if attempt == self.nav_retries:
-                    logger.info("净值 API 最后一次重试，刷新基金页 f=%d", fund_id)
-                    self.fetch_page(fund_id, locale, skip_gap=True)
-                    if self._captured_nav_line:
-                        data = self._captured_nav_line
-                        self._captured_nav_line = None
-                        logger.info(
-                            "刷新后捕获净值 points=%d",
-                            len(data.get("line") or []),
-                        )
-                        return data
+                if cf and self.headless:
+                    # headless 无法手动验证：重建会话再试；有界面模式保留窗口让用户点验证
+                    self.restart()
+                elif cf:
+                    logger.warning("请在浏览器窗口完成 Cloudflare 验证，随后会自动重试净值 API")
+                    self._notify_cf("净值接口被拦截，需手动过验证", fund_id)
+                logger.info("净值 API 重试前重新打开基金页 f=%d", fund_id)
+                self.fetch_page(fund_id, locale, skip_gap=True)
+                if self._captured_nav_line:
+                    data = self._captured_nav_line
+                    self._captured_nav_line = None
+                    logger.info(
+                        "刷新后捕获净值 points=%d",
+                        len(data.get("line") or []),
+                    )
+                    return data
+
+            if not has_fund_page_content(read_page_state(self.page)[1]):
+                raise CfChallengeError("基金页非真实内容，拒绝在挑战页上请求净值")
 
             data = self._fetch_nav_via_page_ui(fund_id, locale, start, end)
             if data is not None:
@@ -717,6 +1067,11 @@ class HtscFundFetcher:
                 last_err = e
                 logger.error("净值 API attempt=%d 失败: %s", attempt, e)
 
+        if isinstance(last_err, CfChallengeError):
+            raise CfChallengeError(
+                f"净值 API 连续被 Cloudflare 挑战: {last_err}；"
+                "可稍后重试或加 --headed 手动通过验证"
+            ) from last_err
         raise RuntimeError(f"净值 API 多次重试仍失败: {last_err}")
 
     def fetch_fund(
@@ -997,10 +1352,11 @@ def run_fetch_job(
     output: Path | None = None,
     sync_url: str = DEFAULT_SYNC_URL,
     no_sync: bool = False,
-    headless: bool = True,
+    headless: bool = False,
     fund_gap_sec: float = DEFAULT_FUND_GAP_SEC,
     page_retries: int = DEFAULT_PAGE_RETRIES,
     nav_retries: int = DEFAULT_NAV_RETRIES,
+    cf_cooldown_sec: float = DEFAULT_CF_COOLDOWN_SEC,
 ) -> int:
     """执行一次抓取（可选同步），返回进程 exit code。"""
     fund_ids = build_fund_order(fund_ids)
@@ -1009,13 +1365,14 @@ def run_fetch_job(
         return 4
 
     logger.info(
-        "计划连续抓取基金: %s, sync=%s, headless=%s, fund_gap=%.1fs, page_retries=%d, nav_retries=%d",
+        "计划连续抓取基金: %s, sync=%s, headless=%s, fund_gap=%.1fs, page_retries=%d, nav_retries=%d, cf_cooldown=%.1fs",
         fund_ids,
         not no_sync,
         headless,
         fund_gap_sec,
         page_retries,
         nav_retries,
+        cf_cooldown_sec,
     )
 
     fetcher = HtscFundFetcher(
@@ -1023,6 +1380,7 @@ def run_fetch_job(
         fund_gap_sec=fund_gap_sec,
         page_retries=page_retries,
         nav_retries=nav_retries,
+        cf_cooldown_sec=cf_cooldown_sec,
     )
     all_data: list[dict[str, Any]] = []
     failed_ids: list[int] = []
@@ -1045,10 +1403,16 @@ def run_fetch_job(
                         start=start,
                         end=end,
                     )
-                except Exception:
+                except Exception as e:
                     logger.exception("基金 f=%d 抓取失败，继续下一个", fund_id)
                     failed_ids.append(fund_id)
                     exit_code = 2
+                    if isinstance(e, CfChallengeError) and idx < len(fund_ids):
+                        cooldown = min(cf_cooldown_sec, 10.0) if not headless else cf_cooldown_sec
+                        logger.warning(
+                            "Cloudflare 拦截，下一只基金前冷却 %.1fs", cooldown
+                        )
+                        time.sleep(cooldown)
                     continue
 
                 all_data.append(data)
@@ -1168,7 +1532,12 @@ def main() -> None:
     parser.add_argument(
         "--headed",
         action="store_true",
-        help="有界面模式（仅本机有 DISPLAY 时可用，Docker 内无效）",
+        help="有界面模式（默认行为，保留兼容）",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="无界面模式（不推荐：遇到 CF 需人工验证时无法处理）",
     )
     parser.add_argument(
         "--fund-gap",
@@ -1188,6 +1557,12 @@ def main() -> None:
         default=DEFAULT_NAV_RETRIES,
         help=f"净值 API 失败重试次数，默认 {DEFAULT_NAV_RETRIES}",
     )
+    parser.add_argument(
+        "--cf-cooldown",
+        type=float,
+        default=DEFAULT_CF_COOLDOWN_SEC,
+        help=f"Cloudflare 挑战后的冷却秒数（重试时按次数递增），默认 {DEFAULT_CF_COOLDOWN_SEC}",
+    )
     args = parser.parse_args()
 
     exit_code = run_fetch_job(
@@ -1198,10 +1573,11 @@ def main() -> None:
         output=Path(args.output) if args.output else None,
         sync_url=args.sync_url,
         no_sync=args.no_sync,
-        headless=not args.headed,
+        headless=args.headless and not args.headed,
         fund_gap_sec=args.fund_gap,
         page_retries=args.retries,
         nav_retries=args.nav_retries,
+        cf_cooldown_sec=args.cf_cooldown,
     )
     sys.exit(exit_code)
 
