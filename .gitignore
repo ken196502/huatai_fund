@@ -12,3 +12,6 @@ wheels/
 # Playwright 浏览器 profile（Cloudflare cookies）
 output/
 
+# 本地环境变量（企微 webhook key 等凭据）
+.env
+

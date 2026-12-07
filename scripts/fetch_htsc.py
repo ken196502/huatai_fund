@@ -6,7 +6,7 @@
   - POST https://am.htsc.com.hk/ajax?a=line              → 净值走势 JSON
 
 站点有 Cloudflare 挑战，纯 httpx 会 403；默认用本机 Chrome，缺失时回退本机 Edge。
-默认有界面模式，需人工过 CF 时发企微通知（WECHAT_WEBHOOK_KEY 可覆盖默认 key）。
+默认有界面模式，需人工过 CF 时发企微通知（key 从 .env/环境变量 WECHAT_WEBHOOK_KEY 读取）。
 Docker 内仍可用 HTSC_BROWSER=playwright-chromium 走内置 chromium-headless-shell。
 抓取完成后默认逐个 POST 同步到内部接口 syncHtProductInfo（抓一个同步一个）。
 
@@ -75,8 +75,8 @@ CF_SOFT_WAIT_SEC = 30.0
 # 有界面模式留足时间让玩家手动完成 Cloudflare 验证
 CF_HEADED_WAIT_SEC = 180.0
 
-# 需要手动过 CF 时发企微通知；可用环境变量 WECHAT_WEBHOOK_KEY 覆盖
-DEFAULT_WEBHOOK_KEY = "REPLACE_WITH_WEBHOOK_KEY"
+# 需要手动过 CF 时发企微通知；key 从 .env / 环境变量 WECHAT_WEBHOOK_KEY 读取
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 CF_NOTIFY_INTERVAL_SEC = 60.0
 
 logging.basicConfig(
@@ -87,13 +87,34 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _load_dotenv(path: Path = ENV_FILE) -> None:
+    """极简 .env 加载：KEY=VALUE，不覆盖已存在的环境变量。"""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+_load_dotenv()
+
+
 class CfChallengeError(RuntimeError):
     """站点返回 Cloudflare 挑战/拦截（403），需冷却后重建浏览器会话。"""
 
 
 def send_wechat_text(text: str, key: str | None = None) -> None:
     """发送企微机器人文本通知；失败只告警，不影响抓取主流程。"""
-    webhook_key = key or os.environ.get("WECHAT_WEBHOOK_KEY") or DEFAULT_WEBHOOK_KEY
+    webhook_key = key or os.environ.get("WECHAT_WEBHOOK_KEY")
+    if not webhook_key:
+        logger.warning("未配置 WECHAT_WEBHOOK_KEY，跳过 CF 验证企微通知")
+        return
     url = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={webhook_key}"
     try:
         resp = httpx.post(
