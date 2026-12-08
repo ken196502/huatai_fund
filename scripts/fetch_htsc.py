@@ -49,11 +49,9 @@ FETCH_STATE_PATH = OUTPUT_DIR / "fetch_state.json"
 # 持久化浏览器配置，复用 Cloudflare cookie，降低反复挑战
 BROWSER_PROFILE_DIR = OUTPUT_DIR / ".browser_profile_htsc"
 
-# 内部同步接口（GET 不支持，必须 POST JSON）
-DEFAULT_SYNC_URL = (
-    "https://opsz.tfisec.cn/publicfundadmin/cms/task/syncHtProductInfo"
-    "?token=REPLACE_WITH_SYNC_TOKEN"
-)
+# 内部同步接口（GET 不支持，必须 POST JSON）；token 从 .env/环境变量读取
+SYNC_URL_BASE = "https://opsz.tfisec.cn/publicfundadmin/cms/task/syncHtProductInfo"
+SYNC_TOKEN_ENV = "HTSC_SYNC_TOKEN"
 
 HEADERS = {
     "User-Agent": (
@@ -103,6 +101,14 @@ def _load_dotenv(path: Path = ENV_FILE) -> None:
 
 
 _load_dotenv()
+
+
+def resolve_sync_url() -> str:
+    """拼出同步接口 URL；token 缺失直接报错，不做隐式兜底。"""
+    token = os.environ.get(SYNC_TOKEN_ENV)
+    if not token:
+        raise RuntimeError(f"缺少 {SYNC_TOKEN_ENV}，请在 .env 中配置同步接口 token")
+    return f"{SYNC_URL_BASE}?token={token}"
 
 
 class CfChallengeError(RuntimeError):
@@ -1371,7 +1377,7 @@ def run_fetch_job(
     start: str | None = None,
     end: str | None = None,
     output: Path | None = None,
-    sync_url: str = DEFAULT_SYNC_URL,
+    sync_url: str | None = None,
     no_sync: bool = False,
     headless: bool = False,
     fund_gap_sec: float = DEFAULT_FUND_GAP_SEC,
@@ -1384,6 +1390,9 @@ def run_fetch_job(
     if output and len(fund_ids) > 1:
         logger.error("--output 仅支持单基金抓取，请去掉 --output 或只指定一个 --fund")
         return 4
+    if not no_sync and not sync_url:
+        # 缺 token 直接抛错，避免带着空 token 同步
+        sync_url = resolve_sync_url()
 
     logger.info(
         "计划连续抓取基金: %s, sync=%s, headless=%s, fund_gap=%.1fs, page_retries=%d, nav_retries=%d, cf_cooldown=%.1fs",
@@ -1542,8 +1551,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--sync-url",
-        default=DEFAULT_SYNC_URL,
-        help="同步接口 URL（默认 opsz syncHtProductInfo）",
+        default=None,
+        help="同步接口完整 URL（默认从 .env 的 HTSC_SYNC_TOKEN 拼出）",
     )
     parser.add_argument(
         "--no-sync",
