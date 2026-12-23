@@ -26,13 +26,10 @@ from apscheduler.triggers.interval import IntervalTrigger
 # 保证 scripts/ 在 import 路径中
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fetch_htsc import DEFAULT_SYNC_URL, run_fetch_job  # noqa: E402
+from fetch_htsc import run_fetch_job  # noqa: E402
+from log_setup import setup_logging  # noqa: E402
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
+setup_logging()
 logger = logging.getLogger(__name__)
 
 _scheduler: BlockingScheduler | None = None
@@ -78,8 +75,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--sync-url",
-        default=os.environ.get("SYNC_URL", DEFAULT_SYNC_URL),
-        help="同步接口 URL",
+        default=os.environ.get("SYNC_URL", ""),
+        help="同步接口 URL（留空则由 fetch_htsc.resolve_sync_url 从 .env 拼出）",
     )
     parser.add_argument(
         "--no-sync",

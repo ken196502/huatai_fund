@@ -73,11 +73,10 @@ PRODUCT_CLASSES: dict[str, tuple[str, str]] = {
 }
 NUM_RE = re.compile(r"\d+(\.\d+)?")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from log_setup import setup_logging  # noqa: E402
+
+setup_logging()
 logger = logging.getLogger("fetch_taikang")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 

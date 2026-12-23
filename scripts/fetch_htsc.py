@@ -77,11 +77,10 @@ CF_HEADED_WAIT_SEC = 180.0
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 CF_NOTIFY_INTERVAL_SEC = 60.0
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from log_setup import setup_logging  # noqa: E402
+
+setup_logging()
 logger = logging.getLogger(__name__)
 
 
