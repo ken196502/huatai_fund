@@ -1215,6 +1215,23 @@ def save_fetch_state(
     )
 
 
+def extract_latest_nav_date(data: dict[str, Any]) -> str:
+    """从抓取结果中提取最新净值日期（各份额 series 最后一点的日期最大值）。"""
+    nav = data.get("nav") or {}
+    dates: list[str] = []
+    for series in nav.get("series") or []:
+        points = series.get("points") or []
+        if points:
+            last_date = points[-1].get("date")
+            if last_date:
+                dates.append(str(last_date))
+    date_range = nav.get("date_range") or {}
+    end = date_range.get("end")
+    if end:
+        dates.append(str(end))
+    return max(dates) if dates else ""
+
+
 def build_fund_order(explicit_fund_ids: list[int] | None) -> list[int]:
     """默认抓取顺序：上次抓取/同步失败的基金优先，再抓其余默认基金。"""
     if explicit_fund_ids:
@@ -1384,8 +1401,9 @@ def run_fetch_job(
     page_retries: int = DEFAULT_PAGE_RETRIES,
     nav_retries: int = DEFAULT_NAV_RETRIES,
     cf_cooldown_sec: float = DEFAULT_CF_COOLDOWN_SEC,
+    stats_out: dict[str, Any] | None = None,
 ) -> int:
-    """执行一次抓取（可选同步），返回进程 exit code。"""
+    """执行一次抓取（可选同步），返回进程 exit code；stats_out 可选回填本轮明细。"""
     fund_ids = build_fund_order(fund_ids)
     if output and len(fund_ids) > 1:
         logger.error("--output 仅支持单基金抓取，请去掉 --output 或只指定一个 --fund")
@@ -1416,6 +1434,7 @@ def run_fetch_job(
     failed_ids: list[int] = []
     sync_failed_ids: list[int] = []
     synced_ids: list[int] = []
+    nav_dates: dict[int, str] = {}
     exit_code = 0
 
     try:
@@ -1446,6 +1465,7 @@ def run_fetch_job(
                     continue
 
                 all_data.append(data)
+                nav_dates[fund_id] = extract_latest_nav_date(data)
                 save_fund_data(data, output, fund_id)
                 print_summary(data)
                 logger.info(
@@ -1489,6 +1509,17 @@ def run_fetch_job(
         exit_code = 1
     finally:
         fetcher.close()
+        if stats_out is not None:
+            stats_out.update(
+                {
+                    "exit_code": exit_code,
+                    "fetched_ids": [d["fund_id"] for d in all_data if isinstance(d.get("fund_id"), int)],
+                    "synced_ids": list(synced_ids),
+                    "failed_ids": list(failed_ids),
+                    "sync_failed_ids": list(sync_failed_ids),
+                    "nav_dates": dict(nav_dates),
+                }
+            )
 
     if not all_data:
         logger.error("未抓取到任何基金数据 failed=%s", failed_ids)
